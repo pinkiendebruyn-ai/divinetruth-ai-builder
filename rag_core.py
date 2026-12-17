@@ -3,7 +3,6 @@ import os
 import re
 import shutil
 import tarfile
-import tempfile
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -430,8 +429,17 @@ def _github_asset_api_url(url: str, token: str) -> str | None:
         return None
 
 
-def _download_file(url: str, dest_path: Path, token: str = "") -> None:
+def _download_headers(token: str, use_api_asset: bool) -> dict[str, str]:
     headers: dict[str, str] = {"Accept": "application/octet-stream"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+        headers["X-GitHub-Api-Version"] = "2022-11-28"
+    return headers
+
+
+def _open_download_response(url: str, token: str = "") -> requests.Response:
+    """Open a streaming download response, preferring GitHub asset API when tokenized."""
+    headers = _download_headers(token, use_api_asset=False)
     download_url = url
     used_api_asset = False
 
@@ -440,62 +448,168 @@ def _download_file(url: str, dest_path: Path, token: str = "") -> None:
         if api_url:
             download_url = api_url
             used_api_asset = True
-            headers["Authorization"] = f"Bearer {token}"
-            headers["X-GitHub-Api-Version"] = "2022-11-28"
+            headers = _download_headers(token, use_api_asset=True)
         else:
-            # Fall back to direct URL; public assets may still work.
-            headers["Authorization"] = f"Bearer {token}"
+            headers = _download_headers(token, use_api_asset=False)
 
-    with requests.get(
+    resp = requests.get(
         download_url,
         headers=headers,
         stream=True,
         timeout=(30, 300),
         allow_redirects=True,
-    ) as resp:
-        if (
-            resp.status_code == 404
-            and token
-            and _is_github_release_asset_url(url)
-            and not used_api_asset
-        ):
-            api_url = _github_asset_api_url(url, token)
-            if api_url:
-                retry_headers = {
-                    "Accept": "application/octet-stream",
-                    "Authorization": f"Bearer {token}",
-                    "X-GitHub-Api-Version": "2022-11-28",
-                }
-                with requests.get(
-                    api_url,
-                    headers=retry_headers,
-                    stream=True,
-                    timeout=(30, 300),
-                    allow_redirects=True,
-                ) as resp2:
-                    resp2.raise_for_status()
-                    with open(dest_path, "wb") as f:
-                        for chunk in resp2.iter_content(chunk_size=1024 * 1024):
-                            if chunk:
-                                f.write(chunk)
-                    return
-        resp.raise_for_status()
-        with open(dest_path, "wb") as f:
-            for chunk in resp.iter_content(chunk_size=1024 * 1024):
+    )
+
+    if (
+        resp.status_code == 404
+        and token
+        and _is_github_release_asset_url(url)
+        and not used_api_asset
+    ):
+        resp.close()
+        api_url = _github_asset_api_url(url, token)
+        if api_url:
+            resp = requests.get(
+                api_url,
+                headers=_download_headers(token, use_api_asset=True),
+                stream=True,
+                timeout=(30, 300),
+                allow_redirects=True,
+            )
+    return resp
+
+
+def _looks_like_html(content_type: str, first_bytes: bytes) -> bool:
+    ct = (content_type or "").lower()
+    prefix = first_bytes.lstrip().lower()
+    return (
+        "text/html" in ct
+        or "application/xhtml" in ct
+        or prefix.startswith(b"<!doctype html")
+        or prefix.startswith(b"<html")
+        or prefix.startswith(b"<head")
+        or prefix.startswith(b"<body")
+    )
+
+
+class _ResponseRawStream:
+    """File-like wrapper for streaming requests response bytes into tarfile."""
+
+    def __init__(self, response: requests.Response, first_chunk: bytes = b"", chunk_size: int = 1024 * 1024):
+        self._response = response
+        self._iter = response.iter_content(chunk_size=chunk_size)
+        self._buffer = bytearray(first_chunk)
+        self._closed = False
+
+    def readable(self) -> bool:
+        return True
+
+    def read(self, size: int = -1) -> bytes:
+        if self._closed:
+            return b""
+        if size is None or size < 0:
+            while True:
+                try:
+                    chunk = next(self._iter)
+                except StopIteration:
+                    break
                 if chunk:
-                    f.write(chunk)
+                    self._buffer.extend(chunk)
+            data = bytes(self._buffer)
+            self._buffer.clear()
+            return data
+
+        while len(self._buffer) < size:
+            try:
+                chunk = next(self._iter)
+            except StopIteration:
+                break
+            if chunk:
+                self._buffer.extend(chunk)
+
+        data = bytes(self._buffer[:size])
+        del self._buffer[:size]
+        return data
+
+    def close(self) -> None:
+        if not self._closed:
+            self._closed = True
+            try:
+                self._response.close()
+            except Exception:
+                pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
 
 
-def _safe_extract_tar_gz(archive_path: Path, target_dir: Path) -> None:
+def _validate_download_response(resp: requests.Response) -> bytes:
+    """Validate response is a gzip tar stream; return first bytes for magic inspection."""
+    if resp.status_code >= 400:
+        body = resp.content[:200]
+        preview = body.decode("utf-8", errors="replace")
+        raise RuntimeError(
+            "Failed to download chroma index "
+            f"(HTTP {resp.status_code}, final URL: {resp.url}). "
+            f"Response preview: {preview!r}"
+        )
+
+    first = b""
+    for chunk in resp.iter_content(chunk_size=64 * 1024):
+        if chunk:
+            first = bytes(chunk)
+            break
+
+    if not first:
+        raise RuntimeError(
+            "Failed to download chroma index: empty response "
+            f"(HTTP {resp.status_code}, final URL: {resp.url})."
+        )
+
+    content_type = resp.headers.get("Content-Type", "")
+    if _looks_like_html(content_type, first):
+        # Read a small preview for diagnosis without consuming the whole body.
+        preview_bytes = bytearray(first)
+        for chunk in resp.iter_content(chunk_size=8192):
+            if not chunk:
+                continue
+            preview_bytes.extend(chunk)
+            if len(preview_bytes) >= 400:
+                break
+        preview = bytes(preview_bytes[:200]).decode("utf-8", errors="replace")
+        raise RuntimeError(
+            "Downloaded content is HTML, not a gzip archive. "
+            f"HTTP {resp.status_code}, final URL: {resp.url}, content-type: {content_type!r}. "
+            f"Response preview: {preview!r}. "
+            "Check CHROMA_DB_URL/GITHUB_TOKEN permissions."
+        )
+
+    if not first.startswith(b"\x1f\x8b"):
+        preview = first[:200].decode("utf-8", errors="replace")
+        raise RuntimeError(
+            "Downloaded content is not a gzip archive (missing gzip magic bytes). "
+            f"HTTP {resp.status_code}, final URL: {resp.url}, content-type: {content_type!r}. "
+            f"Response preview: {preview!r}"
+        )
+
+    return first
+
+
+def _safe_extract_tar_stream(resp: requests.Response, target_dir: Path, first_chunk: bytes) -> None:
+    """Stream-extract a tar.gz response into target_dir without saving archive to disk."""
     target_dir.mkdir(parents=True, exist_ok=True)
     target_root = target_dir.resolve()
-    with tarfile.open(archive_path, "r:gz") as tar:
-        members = tar.getmembers()
-        for member in members:
-            member_path = (target_root / member.name).resolve()
-            if not str(member_path).startswith(str(target_root)):
-                raise RuntimeError(f"Unsafe path in archive: {member.name}")
-        tar.extractall(path=target_dir)
+    with _ResponseRawStream(resp, first_chunk=first_chunk) as stream:
+        with tarfile.open(fileobj=stream, mode="r|gz") as tar:
+            for member in tar:
+                member_path = (target_root / member.name).resolve()
+                if not str(member_path).startswith(str(target_root) + os.sep) and member_path != target_root:
+                    raise RuntimeError(f"Unsafe path in archive: {member.name}")
+                tar.extract(member, path=target_dir)
 
 
 def ensure_chroma_db(db_dir: str = DB_DIR) -> str:
@@ -516,24 +630,66 @@ def ensure_chroma_db(db_dir: str = DB_DIR) -> str:
         )
 
     log(f"[index] {db_dir} missing/empty. Downloading prebuilt index...")
-    db_path.parent.mkdir(parents=True, exist_ok=True)
+    parent = db_path.parent
+    parent.mkdir(parents=True, exist_ok=True)
+    staging_path = parent / f".{db_path.name}.tmp-download"
+    backup_path = parent / f".{db_path.name}.backup"
 
-    with tempfile.TemporaryDirectory(prefix="chroma_dl_") as tmp:
-        tmp_dir = Path(tmp)
-        archive_path = tmp_dir / "chroma_db.tar.gz"
-        _download_file(url, archive_path, token=token)
+    # Clean stale temp dirs from previous failed attempts.
+    if staging_path.exists():
+        shutil.rmtree(staging_path, ignore_errors=True)
+    if backup_path.exists():
+        shutil.rmtree(backup_path, ignore_errors=True)
 
-        extract_dir = tmp_dir / "extract"
-        extract_dir.mkdir(parents=True, exist_ok=True)
-        _safe_extract_tar_gz(archive_path, extract_dir)
+    resp: requests.Response | None = None
+    try:
+        resp = _open_download_response(url, token=token)
+        first_chunk = _validate_download_response(resp)
+
+        staging_path.mkdir(parents=True, exist_ok=True)
+        _safe_extract_tar_stream(resp, staging_path, first_chunk=first_chunk)
+        resp.close()
+        resp = None
 
         # Accept either an archive containing chroma_db/ or the DB contents directly.
-        candidate = extract_dir / db_path.name
-        source_dir = candidate if candidate.exists() and candidate.is_dir() else extract_dir
+        candidate = staging_path / db_path.name
+        source_dir = candidate if candidate.exists() and candidate.is_dir() else staging_path
+        if not any(source_dir.iterdir()):
+            raise RuntimeError(f"Downloaded index archive did not produce a valid {db_dir}/ directory.")
 
         if db_path.exists():
-            shutil.rmtree(db_path)
-        shutil.copytree(source_dir, db_path)
+            db_path.replace(backup_path)
+        try:
+            if source_dir == candidate:
+                shutil.move(str(source_dir), str(db_path))
+            else:
+                shutil.move(str(staging_path), str(db_path))
+        except Exception:
+            if backup_path.exists() and not db_path.exists():
+                try:
+                    backup_path.replace(db_path)
+                except Exception:
+                    pass
+            raise
+
+        if backup_path.exists():
+            shutil.rmtree(backup_path, ignore_errors=True)
+
+    except Exception:
+        # Leave no half-extracted index behind.
+        try:
+            if resp is not None:
+                resp.close()
+        except Exception:
+            pass
+        if staging_path.exists():
+            shutil.rmtree(staging_path, ignore_errors=True)
+        if db_path.exists() and not any(db_path.iterdir()):
+            shutil.rmtree(db_path, ignore_errors=True)
+        raise
+    finally:
+        if staging_path.exists():
+            shutil.rmtree(staging_path, ignore_errors=True)
 
     if not db_path.exists() or not any(db_path.iterdir()):
         raise RuntimeError(f"Downloaded index archive did not produce a valid {db_dir}/ directory.")
