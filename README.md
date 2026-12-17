@@ -1,2 +1,2 @@
-# divinetruth-ai-builder
-Lightweight, zero-disk-bloat text extraction and AI knowledge base pipeline for the Divine Truth public document archive, built to provide a citation-backed Q&amp;A assistant back to the site operators.
+Divine Truth AI Assistant & Corpus Builder
+This project extracts and structures publicly available transcripts, booklets, and outlines from the Divine Truth document archive into a clean, metadata-indexed .jsonl corpus. The goal is to build an accurate, citation-backed AI assistant (using Retrieval-Augmented Generation) that allows visitors and researchers to search teachings with exact document and page references, intended to be gifted back to the site operators.
