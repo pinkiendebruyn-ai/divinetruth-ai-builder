@@ -1,2 +1,6 @@
 playwright
 pymupdf
+chromadb
+fastembed
+openai
+python-dotenv
