@@ -1,0 +1,6 @@
+*.jsonl
+*.pdf
+*.db
+*.sqlite3
+__pycache__/
+.env
