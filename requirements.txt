@@ -4,3 +4,4 @@ chromadb
 fastembed
 openai
 python-dotenv
+streamlit
