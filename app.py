@@ -72,6 +72,12 @@ with st.sidebar:
     year_options = ["All Years"] + [str(y) for y in range(2005, 2024)]
     selected_year = st.selectbox("Year filter", options=year_options, index=0)
     doc_type = st.selectbox("Document type filter", options=["All Types", "Transcripts", "Booklets", "Reference books"], index=0)
+    source_priority = st.radio(
+        "Source Priority",
+        options=["Divine Truth First", "Divine Truth Only", "All Archive Sources (Unweighted)"],
+        index=0,
+        help="Prioritize direct Divine Truth presentations over external reference works without rebuilding the index.",
+    )
     st.caption("Filters apply to retrieval (ChromaDB metadata/year + document type matching).")
 
     st.divider()
@@ -149,6 +155,7 @@ if prompt:
                 top_k=8,
                 year=selected_year,
                 doc_type_filter=doc_type,
+                source_priority=source_priority,
             )
             documents = result.get("documents") or []
             metadatas = result.get("metadatas") or []

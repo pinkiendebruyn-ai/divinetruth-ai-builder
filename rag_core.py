@@ -231,11 +231,20 @@ def format_clean_title(filename: str = "", title: str = "") -> str:
     return candidate or "Untitled"
 
 
+def is_external_reference(meta: dict[str, Any]) -> bool:
+    """Identify external reference books/materials (not direct Divine Truth presentations)."""
+    filename = str(meta.get("filename", "") or "").lower()
+    doc_type = str(meta.get("doc_type", "") or "").lower()
+    hay = f"{filename} {doc_type}"
+    if "pubpi" in hay or "bkswed" in hay or "book-published" in hay:
+        return True
+    # Direct Divine Truth presentations are typically marked with jesmm / -dt-.
+    has_dt_marker = "jesmm" in hay or "-dt-" in hay
+    return not has_dt_marker
+
+
 def is_reference_work(meta: dict[str, Any]) -> bool:
-    hay = " ".join(
-        str(meta.get(k, "") or "") for k in ("filename", "title", "doc_type", "url")
-    ).lower()
-    return "pubpi" in hay or "book-published" in hay or "published book" in hay
+    return is_external_reference(meta)
 
 
 def source_kind_label(meta: dict[str, Any]) -> str:
@@ -730,14 +739,24 @@ def retrieve(
     top_k: int = TOP_K,
     year: str | None = None,
     doc_type_filter: str = "All Types",
+    source_priority: str = "Divine Truth First",
 ) -> dict[str, list[Any]]:
     q_emb = list(embedder.embed([question]))[0].tolist()
     where = None
     if year and year != "All Years":
         where = {"year": str(year)}
 
+    # Candidate pool sizes by mode.
+    if source_priority == "Divine Truth Only":
+        fetch_k = 30
+    elif source_priority == "Divine Truth First":
+        fetch_k = 24
+    else:
+        # "All Archive Sources (Unweighted)" or unknown mode
+        fetch_k = top_k
     # Fetch extra when post-filtering by type.
-    fetch_k = top_k * 5 if doc_type_filter and doc_type_filter != "All Types" else top_k
+    if doc_type_filter and doc_type_filter != "All Types":
+        fetch_k = max(fetch_k, top_k * 5)
     fetch_k = max(fetch_k, top_k)
 
     query_kwargs: dict[str, Any] = {
@@ -753,17 +772,50 @@ def retrieve(
     metadatas = (result.get("metadatas") or [[]])[0]
     distances = (result.get("distances") or [[]])[0]
 
-    filtered_docs: list[str] = []
-    filtered_metas: list[dict[str, Any]] = []
-    filtered_dists: list[float] = []
+    candidates: list[tuple[str, dict[str, Any], float]] = []
     for doc, meta, dist in zip(documents, metadatas, distances):
         meta = meta or {}
         if not matches_doc_type(meta, doc_type_filter):
             continue
-        filtered_docs.append(doc or "")
-        filtered_metas.append(meta)
-        filtered_dists.append(dist)
-        if len(filtered_docs) >= top_k:
-            break
+        candidates.append((doc or "", meta, dist))
 
-    return {"documents": filtered_docs, "metadatas": filtered_metas, "distances": filtered_dists}
+    selected: list[tuple[str, dict[str, Any], float]] = []
+    if source_priority == "Divine Truth Only":
+        for item in candidates:
+            if not is_external_reference(item[1]):
+                selected.append(item)
+            if len(selected) >= top_k:
+                break
+    elif source_priority == "Divine Truth First":
+        dt = [c for c in candidates if not is_external_reference(c[1])]
+        ext = [c for c in candidates if is_external_reference(c[1])]
+        # Up to 6 DT + up to 2 external, then fill remaining slots from either pool.
+        selected.extend(dt[:6])
+        selected.extend(ext[:2])
+        if len(selected) < top_k:
+            used = set(id(x) for x in selected)
+            for item in dt[6:] + ext[2:]:
+                if id(item) in used:
+                    continue
+                selected.append(item)
+                if len(selected) >= top_k:
+                    break
+        selected = selected[:top_k]
+    else:
+        # "All Archive Sources (Unweighted)" (default fallback): raw top semantic matches.
+        selected = candidates[:top_k]
+
+    return {
+        "documents": [d for d, _, _ in selected],
+        "metadatas": [m for _, m, _ in selected],
+        "distances": [dist for _, _, dist in selected],
+    }
+
+
+# Backward-compatible alias
+def retrieve_chunks(*args: Any, **kwargs: Any) -> dict[str, list[Any]]:
+    return retrieve(*args, **kwargs)
+
+
+def query_corpus(*args: Any, **kwargs: Any) -> dict[str, list[Any]]:
+    return retrieve(*args, **kwargs)
