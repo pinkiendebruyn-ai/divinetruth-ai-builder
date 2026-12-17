@@ -11,7 +11,7 @@ from openai import APIConnectionError, APITimeoutError, OpenAI, RateLimitError
 DB_DIR = "./chroma_db"
 COLLECTION_NAME = "divinetruth_corpus"
 EMBED_MODEL = "BAAI/bge-small-en-v1.5"
-TOP_K = 5
+TOP_K = 8
 MAX_CONTEXT_CHARS_PER_CHUNK = 1800
 
 SYSTEM_PROMPT = """You are a careful assistant answering questions about Divine Truth materials.
@@ -27,21 +27,32 @@ def log(msg: str) -> None:
     print(msg, flush=True)
 
 
-def load_config() -> dict[str, dict[str, str]]:
+def load_tiers() -> list[dict[str, str]]:
     load_dotenv()
-    primary = {
-        "name": "primary",
-        "base_url": os.getenv("PRIMARY_BASE_URL", "https://integrate.api.nvidia.com/v1").strip(),
-        "api_key": os.getenv("PRIMARY_API_KEY", "").strip(),
-        "model": os.getenv("PRIMARY_MODEL", "meta/llama-3.3-70b-instruct").strip(),
-    }
-    fallback = {
-        "name": "fallback",
-        "base_url": os.getenv("FALLBACK_BASE_URL", "https://openrouter.ai/api/v1").strip(),
-        "api_key": os.getenv("FALLBACK_API_KEY", "").strip(),
-        "model": os.getenv("FALLBACK_MODEL", "meta-llama/llama-3.3-70b-instruct:free").strip(),
-    }
-    return {"primary": primary, "fallback": fallback}
+    tiers = [
+        {
+            "name": "primary",
+            "label": "Primary (NVIDIA NIM)",
+            "base_url": os.getenv("PRIMARY_BASE_URL", "https://integrate.api.nvidia.com/v1").strip(),
+            "api_key": os.getenv("PRIMARY_API_KEY", "").strip(),
+            "model": os.getenv("PRIMARY_MODEL", "nvidia/nemotron-3-ultra-550b-a55b").strip(),
+        },
+        {
+            "name": "secondary",
+            "label": "Secondary (AMD Token Lab)",
+            "base_url": os.getenv("SECONDARY_BASE_URL", "https://api.tokenlab.amd.com/v1").strip(),
+            "api_key": os.getenv("SECONDARY_API_KEY", "").strip(),
+            "model": os.getenv("SECONDARY_MODEL", "Qwen 3.8").strip(),
+        },
+        {
+            "name": "tertiary",
+            "label": "Tertiary (OpenRouter)",
+            "base_url": os.getenv("TERTIARY_BASE_URL", "https://openrouter.ai/api/v1").strip(),
+            "api_key": os.getenv("TERTIARY_API_KEY", "").strip(),
+            "model": os.getenv("TERTIARY_MODEL", "z-ai/glm-5.3:free").strip(),
+        },
+    ]
+    return tiers
 
 
 def make_client(cfg: dict[str, str]) -> OpenAI:
@@ -77,16 +88,15 @@ def build_context(metadatas: list[dict[str, Any]], documents: list[str]) -> str:
 def should_fallback(err: Exception) -> bool:
     if isinstance(err, (RateLimitError, APITimeoutError, APIConnectionError)):
         return True
-    # Some providers surface rate/timeout as generic API errors with status codes.
     status = getattr(err, "status_code", None)
     if status in (408, 409, 429, 500, 502, 503, 504):
         return True
     msg = str(err).lower()
-    markers = ["rate limit", "timeout", "timed out", "temporarily unavailable", "overloaded"]
+    markers = ["rate limit", "timeout", "timed out", "temporarily unavailable", "overloaded", "connection"]
     return any(m in msg for m in markers)
 
 
-def ask_model(question: str, context: str, cfgs: dict[str, dict[str, str]]) -> str:
+def ask_model(question: str, context: str, tiers: list[dict[str, str]]) -> str:
     user_prompt = (
         "Use ONLY the excerpts below to answer the question.\n\n"
         f"Question:\n{question}\n\n"
@@ -94,12 +104,14 @@ def ask_model(question: str, context: str, cfgs: dict[str, dict[str, str]]) -> s
         "Answer with inline citations for every claim in the form [Title, Date, Page X]."
     )
 
+    configured = [t for t in tiers if t.get("api_key") and not t["api_key"].startswith("your_")]
+    if not configured:
+        raise RuntimeError(
+            "No API keys configured. Set PRIMARY_API_KEY, SECONDARY_API_KEY, or TERTIARY_API_KEY in .env."
+        )
+
     errors: list[str] = []
-    for name in ("primary", "fallback"):
-        cfg = cfgs[name]
-        if not cfg.get("api_key") or cfg["api_key"].startswith("your_"):
-            errors.append(f"{name}: missing API key")
-            continue
+    for i, cfg in enumerate(configured):
         try:
             client = make_client(cfg)
             resp = client.chat.completions.create(
@@ -113,21 +125,20 @@ def ask_model(question: str, context: str, cfgs: dict[str, dict[str, str]]) -> s
             content = resp.choices[0].message.content if resp.choices else None
             if not content:
                 raise RuntimeError("Empty response from model")
-            if name == "fallback":
-                log("[chat] (Answered via fallback endpoint)")
+            log(f"[chat] Answered by {cfg['label']} ({cfg['model']})")
             return content.strip()
         except Exception as e:
-            errors.append(f"{name} ({cfg.get('model')}): {e}")
-            if name == "primary" and should_fallback(e):
-                log(f"[chat] Primary endpoint failed ({e.__class__.__name__}); trying fallback...")
+            errors.append(f"{cfg['name']} ({cfg.get('model')}): {e.__class__.__name__}: {e}")
+            has_next = i < len(configured) - 1
+            if has_next and should_fallback(e):
+                log(f"[chat] {cfg['label']} failed with rate-limit/timeout/connection error; trying next tier...")
                 continue
-            if name == "primary":
-                # For non-fallback-worthy primary errors, still try fallback as a resilience measure.
-                log(f"[chat] Primary endpoint error; trying fallback...")
+            if has_next:
+                log(f"[chat] {cfg['label']} failed; trying next tier...")
                 continue
             break
 
-    raise RuntimeError("All endpoints failed. " + " | ".join(errors))
+    raise RuntimeError("All configured endpoints failed. " + " | ".join(errors))
 
 
 def dedupe_sources(metadatas: list[dict[str, Any]]) -> list[dict[str, str]]:
@@ -145,7 +156,7 @@ def dedupe_sources(metadatas: list[dict[str, Any]]) -> list[dict[str, str]]:
 
 
 def main() -> None:
-    cfgs = load_config()
+    tiers = load_tiers()
 
     if not os.path.isdir(DB_DIR):
         log(f"[chat] Missing {DB_DIR}. Run: python build_index.py")
@@ -160,7 +171,13 @@ def main() -> None:
         log(f"[chat] Collection '{COLLECTION_NAME}' not found. Run: python build_index.py")
         sys.exit(1)
 
-    log("[chat] Ready. Ask questions grounded in the Divine Truth corpus.")
+    configured_names = [t["label"] for t in tiers if t.get("api_key") and not t["api_key"].startswith("your_")]
+    if configured_names:
+        log(f"[chat] Configured tiers: {', '.join(configured_names)}")
+    else:
+        log("[chat] No API keys configured yet; set keys in .env before asking questions.")
+
+    log(f"[chat] Ready. Retrieval: top {TOP_K} chunks. Ask questions grounded in the Divine Truth corpus.")
     while True:
         try:
             question = input("Ask a question (or 'exit'): ").strip()
@@ -191,7 +208,7 @@ def main() -> None:
 
         context = build_context(metadatas, documents)
         try:
-            answer = ask_model(question, context, cfgs)
+            answer = ask_model(question, context, tiers)
         except Exception as e:
             log(f"[chat] Error: {e}")
             continue
