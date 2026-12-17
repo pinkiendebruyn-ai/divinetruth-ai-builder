@@ -32,10 +32,10 @@ The goal is to help visitors and researchers explore the materials with exact so
 
 The app needs the local Chroma index folder (`chroma_db/`). Choose one:
 
-**Option A (recommended): download prebuilt index from GitHub Actions**
-1. Open the repository Actions tab.
-2. Open the latest successful **Build Chroma index** run.
-3. Download the `chroma-db` artifact.
+**Option A (recommended): download prebuilt index from GitHub Releases**
+1. Open the repository **Releases** page.
+2. Open release **`v1.0-index`** (“Prebuilt ChromaDB Index”).
+3. Download `chroma_db.tar.gz`.
 4. Extract it so the `chroma_db/` folder sits in the project root (same folder as `app.py`).
 
 **Option B: build locally**
@@ -126,6 +126,8 @@ The workflow `.github/workflows/build-index.yml` can be run manually (Actions �
 - `chroma-db` artifact (`chroma_db.tar.gz`)
 - `build-index-log` artifact
 
+For manual downloads, prefer the permanent release asset: **Releases → `v1.0-index` → `chroma_db.tar.gz`**.
+
 ## Repository notes
 
 - Large generated files are ignored by `.gitignore` (`*.jsonl`, `*.pdf`, `*.db`, `*.sqlite3`, `chroma_db/`, `.env`, logs, virtual envs).
@@ -135,7 +137,7 @@ The workflow `.github/workflows/build-index.yml` can be run manually (Actions �
 ## Troubleshooting
 
 - **`Python was not found`**: install Python 3.11+ and ensure PATH is enabled.
-- **`Missing chroma_db` / index errors**: download the Actions `chroma-db` artifact or run `python build_index.py`.
+- **`Missing chroma_db` / index errors**: download `chroma_db.tar.gz` from Releases (`v1.0-index`) and extract it, or run `python build_index.py`.
 - **No answer / provider errors**: verify `.env` has at least one valid API key and internet access.
 - **Slow first run**: dependency install and model/index loading can take time on first launch.
 - **ONNX CPU warning (`GetPciBusId`)**: harmless on machines without a GPU.
