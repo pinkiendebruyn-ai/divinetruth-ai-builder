@@ -1,9 +1,15 @@
 #!/usr/bin/env python3
 import os
 import re
+import shutil
+import tarfile
+import tempfile
+from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import chromadb
+import requests
 from dotenv import load_dotenv
 from fastembed import TextEmbedding
 from openai import APIConnectionError, APITimeoutError, OpenAI, RateLimitError
@@ -367,11 +373,181 @@ def dedupe_sources(metadatas: list[dict[str, Any]]) -> list[dict[str, str]]:
     return out
 
 
+def _secret_or_env(name: str) -> str:
+    """Read config from Streamlit secrets (when available) or environment variables."""
+    # Environment/.env takes precedence for local overrides, but st.secrets is also checked.
+    val = os.getenv(name, "").strip()
+    if val:
+        return val
+    try:
+        import streamlit as st  # type: ignore
+
+        secrets = getattr(st, "secrets", None)
+        if secrets is not None and name in secrets:
+            secret_val = secrets.get(name)
+            if secret_val:
+                return str(secret_val).strip()
+    except Exception:
+        pass
+    return ""
+
+
+def _is_github_release_asset_url(url: str) -> bool:
+    try:
+        parsed = urlparse(url)
+    except Exception:
+        return False
+    return parsed.netloc.lower() == "github.com" and "/releases/download/" in parsed.path
+
+
+def _github_asset_api_url(url: str, token: str) -> str | None:
+    """Resolve a GitHub browser download URL to the releases asset API endpoint."""
+    try:
+        parsed = urlparse(url)
+        parts = [x for x in parsed.path.split("/") if x]
+        # owner/repo/releases/download/tag/asset...
+        if len(parts) < 6 or parts[2] != "releases" or parts[3] != "download":
+            return None
+        owner, repo = parts[0], parts[1]
+        tag = parts[4]
+        asset_name = "/".join(parts[5:])
+        if not asset_name:
+            return None
+        headers = {
+            "Accept": "application/vnd.github+json",
+            "Authorization": f"Bearer {token}",
+            "X-GitHub-Api-Version": "2022-11-28",
+        }
+        api = f"https://api.github.com/repos/{owner}/{repo}/releases/tags/{tag}"
+        resp = requests.get(api, headers=headers, timeout=30)
+        resp.raise_for_status()
+        data = resp.json() or {}
+        for asset in data.get("assets") or []:
+            if asset.get("name") == asset_name and asset.get("id"):
+                return f"https://api.github.com/repos/{owner}/{repo}/releases/assets/{asset['id']}"
+        return None
+    except Exception:
+        return None
+
+
+def _download_file(url: str, dest_path: Path, token: str = "") -> None:
+    headers: dict[str, str] = {"Accept": "application/octet-stream"}
+    download_url = url
+    used_api_asset = False
+
+    if token and _is_github_release_asset_url(url):
+        api_url = _github_asset_api_url(url, token)
+        if api_url:
+            download_url = api_url
+            used_api_asset = True
+            headers["Authorization"] = f"Bearer {token}"
+            headers["X-GitHub-Api-Version"] = "2022-11-28"
+        else:
+            # Fall back to direct URL; public assets may still work.
+            headers["Authorization"] = f"Bearer {token}"
+
+    with requests.get(
+        download_url,
+        headers=headers,
+        stream=True,
+        timeout=(30, 300),
+        allow_redirects=True,
+    ) as resp:
+        if (
+            resp.status_code == 404
+            and token
+            and _is_github_release_asset_url(url)
+            and not used_api_asset
+        ):
+            api_url = _github_asset_api_url(url, token)
+            if api_url:
+                retry_headers = {
+                    "Accept": "application/octet-stream",
+                    "Authorization": f"Bearer {token}",
+                    "X-GitHub-Api-Version": "2022-11-28",
+                }
+                with requests.get(
+                    api_url,
+                    headers=retry_headers,
+                    stream=True,
+                    timeout=(30, 300),
+                    allow_redirects=True,
+                ) as resp2:
+                    resp2.raise_for_status()
+                    with open(dest_path, "wb") as f:
+                        for chunk in resp2.iter_content(chunk_size=1024 * 1024):
+                            if chunk:
+                                f.write(chunk)
+                    return
+        resp.raise_for_status()
+        with open(dest_path, "wb") as f:
+            for chunk in resp.iter_content(chunk_size=1024 * 1024):
+                if chunk:
+                    f.write(chunk)
+
+
+def _safe_extract_tar_gz(archive_path: Path, target_dir: Path) -> None:
+    target_dir.mkdir(parents=True, exist_ok=True)
+    target_root = target_dir.resolve()
+    with tarfile.open(archive_path, "r:gz") as tar:
+        members = tar.getmembers()
+        for member in members:
+            member_path = (target_root / member.name).resolve()
+            if not str(member_path).startswith(str(target_root)):
+                raise RuntimeError(f"Unsafe path in archive: {member.name}")
+        tar.extractall(path=target_dir)
+
+
+def ensure_chroma_db(db_dir: str = DB_DIR) -> str:
+    """Ensure the ChromaDB directory exists and is non-empty; download if configured."""
+    db_path = Path(db_dir)
+    if db_path.exists() and any(db_path.iterdir()):
+        return str(db_path)
+
+    load_dotenv()
+    url = _secret_or_env("CHROMA_DB_URL")
+    token = _secret_or_env("GITHUB_TOKEN")
+
+    if not url:
+        raise FileNotFoundError(
+            f"Missing {db_dir}/ and CHROMA_DB_URL is not configured. "
+            "Set CHROMA_DB_URL (and GITHUB_TOKEN for private GitHub release assets) "
+            "or provide the prebuilt chroma_db folder locally."
+        )
+
+    log(f"[index] {db_dir} missing/empty. Downloading prebuilt index...")
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+
+    with tempfile.TemporaryDirectory(prefix="chroma_dl_") as tmp:
+        tmp_dir = Path(tmp)
+        archive_path = tmp_dir / "chroma_db.tar.gz"
+        _download_file(url, archive_path, token=token)
+
+        extract_dir = tmp_dir / "extract"
+        extract_dir.mkdir(parents=True, exist_ok=True)
+        _safe_extract_tar_gz(archive_path, extract_dir)
+
+        # Accept either an archive containing chroma_db/ or the DB contents directly.
+        candidate = extract_dir / db_path.name
+        source_dir = candidate if candidate.exists() and candidate.is_dir() else extract_dir
+
+        if db_path.exists():
+            shutil.rmtree(db_path)
+        shutil.copytree(source_dir, db_path)
+
+    if not db_path.exists() or not any(db_path.iterdir()):
+        raise RuntimeError(f"Downloaded index archive did not produce a valid {db_dir}/ directory.")
+
+    log(f"[index] Index ready at {db_dir}/")
+    return str(db_path)
+
+
 def get_embedder() -> TextEmbedding:
     return TextEmbedding(model_name=EMBED_MODEL)
 
 
 def get_collection() -> Any:
+    ensure_chroma_db(DB_DIR)
     client = chromadb.PersistentClient(path=DB_DIR)
     return client.get_collection(COLLECTION_NAME)
 

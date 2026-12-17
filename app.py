@@ -91,14 +91,18 @@ with st.sidebar:
         st.session_state.last_provider = ""
         st.rerun()
 
+index_ok = False
+embedder = None
+collection = None
 try:
-    embedder, collection = load_resources()
+    with st.spinner("Preparing search index (first-time startup may take ~30 seconds)..."):
+        embedder, collection = load_resources()
     index_ok = True
 except Exception as e:
     index_ok = False
     st.error(
         f"Could not load the local index (`{DB_DIR}` / collection `{COLLECTION_NAME}`). "
-        f"Run `python build_index.py` or extract the built index artifact. Details: {e}"
+        f"Run `python build_index.py`, extract the built index artifact, or set `CHROMA_DB_URL`. Details: {e}"
     )
 
 for msg in st.session_state.messages:
